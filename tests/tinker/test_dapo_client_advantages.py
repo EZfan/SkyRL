@@ -18,8 +18,8 @@ _PPO_UTILS_MODULE = "skyrl.backends.skyrl_train.utils.ppo_utils"
 def _stub_optional_dapo_client_deps() -> None:
     """Let ``dapo_client.py`` import without the ``skyrl-train`` extra (CI tinker job).
 
-    ``compute_advantages`` does not touch AIME env utils or loss-reduction helpers; stub them
-  only when missing so the full training client still loads unchanged under ``skyrl-train``.
+      ``compute_advantages`` does not touch AIME env utils or loss-reduction helpers; stub them
+    only when missing so the full training client still loads unchanged under ``skyrl-train``.
     """
     if importlib.util.find_spec("skyrl_gym") is None:
         for name in (
@@ -128,3 +128,32 @@ def test_single_trajectory_group_unchanged(Trajectory, compute_advantages):
     trajectories = [_trajectory(Trajectory, reward=reward, prompt_group=7, num_tokens=num_tokens)]
     compute_advantages(trajectories, grpo_norm_by_std=False)
     assert trajectories[0].advantages == [reward] * num_tokens
+
+
+def test_identical_rewards_zero_advantage_when_float64_mean_is_inexact(Trajectory, compute_advantages):
+    # [0.3] * 16 has an exact float64 mean, so it still passes if the equality guard is removed.
+    # [0.7] * 3 does not: without the guard, std normalization yields about 1.11e-10 instead of 0.0.
+    trajectories = [_trajectory(Trajectory, reward=0.7, prompt_group=0) for _ in range(3)]
+    compute_advantages(trajectories, grpo_norm_by_std=True)
+    for traj in trajectories:
+        assert traj.advantages == [0.0] * len(traj.response_tokens)
+        assert all(a == 0.0 for a in traj.advantages)
+
+
+def test_close_distinct_rewards_use_float64_statistics(Trajectory, compute_advantages):
+    # Overlong-penalty rewards for correct responses 1200 and 1199 tokens into a 4000-token buffer.
+    # float32 mean/std shifts the first advantage from about -0.70312928 to about -0.70289527,
+    # which is outside the 1e-5 tolerance used by the distinct-reward check above.
+    rewards = [0.7, 0.70025]
+    trajectories = [_trajectory(Trajectory, reward=r, prompt_group=0) for r in rewards]
+    compute_advantages(trajectories, grpo_norm_by_std=True)
+
+    scores_tensor = torch.tensor(rewards, dtype=torch.float64)
+    mean = scores_tensor.mean().item()
+    std = scores_tensor.std().item()
+    epsilon = 1e-6
+    expected = [(r - mean) / (std + epsilon) for r in rewards]
+
+    for traj, exp in zip(trajectories, expected, strict=True):
+        assert len(traj.advantages) == len(traj.response_tokens)
+        assert all(abs(a - exp) < 1e-5 for a in traj.advantages)
